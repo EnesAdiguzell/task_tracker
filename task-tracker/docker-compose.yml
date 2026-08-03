@@ -1,0 +1,118 @@
+# Development ortamı için compose. Prod deployment için ayrı bir
+# compose (veya doğrudan k8s manifest'leri) kullanılacak; bu dosya
+# geliştirici makinelerine göre optimize edildi.
+
+name: task-tracker
+
+services:
+  # ------------------------------------------------------------
+  # PostgreSQL 16 — LTREE, pgcrypto, btree_gist migration'larda
+  # CREATE EXTENSION ile açılıyor; base image'da tümü mevcut.
+  # ------------------------------------------------------------
+  postgres:
+    image: postgres:16-alpine
+    container_name: tasktracker-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: tasktracker
+      POSTGRES_PASSWORD: tasktracker
+      POSTGRES_DB: tasktracker
+      # UTF-8 + C.UTF-8: LTREE label sıralaması deterministik olsun
+      POSTGRES_INITDB_ARGS: "--encoding=UTF8 --locale=C.UTF-8"
+    ports:
+      # Host'tan psql/DBeaver ile bağlanmak için. Sadece localhost'a bind.
+      - "127.0.0.1:5432:5432"
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U tasktracker -d tasktracker"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 5s
+    networks:
+      - tasktracker-net
+
+  # ------------------------------------------------------------
+  # Migration runner — tek atımlık. postgres healthy olunca
+  # çalışır, migration'ları uygular, exit 0 ile kapanır.
+  # Backend bu servisin başarıyla tamamlanmasını bekler.
+  # ------------------------------------------------------------
+  migrator:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+      target: development
+    container_name: tasktracker-migrator
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      NODE_ENV: development
+      DATABASE_URL: postgres://tasktracker:tasktracker@postgres:5432/tasktracker
+      # migrate script'i başka env'leri okumaz; ama env validation
+      # aynı Zod şemasından geçtiği için zorunlu alanları veriyoruz.
+      JWT_ACCESS_SECRET: dev_access_secret_must_be_at_least_32_chars_long_xx
+      JWT_REFRESH_SECRET: dev_refresh_secret_must_be_at_least_32_chars_long_x
+      LOG_LEVEL: info
+    volumes:
+      # Migration SQL'leri edit ederken rebuild gerekmesin.
+      - ./backend/src/db:/app/src/db:ro
+    command: ["npm", "run", "migrate"]
+    networks:
+      - tasktracker-net
+    restart: "no"
+
+  # ------------------------------------------------------------
+  # Backend (Node.js + Express + TypeScript) — hot-reload'lı dev
+  # ------------------------------------------------------------
+  backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+      target: development
+    container_name: tasktracker-backend
+    depends_on:
+      postgres:
+        condition: service_healthy
+      migrator:
+        condition: service_completed_successfully
+    environment:
+      NODE_ENV: development
+      PORT: 4000
+      DATABASE_URL: postgres://tasktracker:tasktracker@postgres:5432/tasktracker
+      DB_POOL_MAX: 10
+      DB_IDLE_TIMEOUT_MS: 30000
+      DB_STATEMENT_TIMEOUT_MS: 10000
+      JWT_ACCESS_SECRET: dev_access_secret_must_be_at_least_32_chars_long_xx
+      JWT_REFRESH_SECRET: dev_refresh_secret_must_be_at_least_32_chars_long_x
+      JWT_ACCESS_TTL: 15m
+      JWT_REFRESH_TTL: 30d
+      CORS_ORIGIN: http://localhost:5173
+      LOG_LEVEL: debug
+    ports:
+      - "127.0.0.1:4000:4000"
+    volumes:
+      # Kaynak kodu bind-mount: host'ta kaydet -> container tsx watch tetiklenir
+      - ./backend/src:/app/src
+      - ./backend/package.json:/app/package.json
+      - ./backend/tsconfig.json:/app/tsconfig.json
+      # Anonymous volume: host'un node_modules'u container'ınkini EZMESİN.
+      - /app/node_modules
+    healthcheck:
+      test: ["CMD", "wget", "--quiet", "--tries=1", "--spider", "http://localhost:4000/health"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 15s
+    networks:
+      - tasktracker-net
+
+volumes:
+  postgres-data:
+    name: tasktracker-postgres-data
+
+networks:
+  tasktracker-net:
+    name: tasktracker-net
+    driver: bridge
